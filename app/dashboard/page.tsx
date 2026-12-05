@@ -67,13 +67,13 @@ export default function AdminHub() {
       highlight: pendingDrinkCount > 0
     },
     {
-      id: 'sales',
+      id: 'sales-report',
       title: 'รายงานยอดขาย & ค่าใช้จ่าย',
       desc: 'สรุปยอดขาย รายวัน, รายเดือน, รายปี พร้อมสถิติมิกเซอร์/เหล้า',
       icon: '📊',
       badge: 'พร้อมใช้งาน',
       badgeColor: 'bg-amber-500/20 text-amber-300 border border-amber-500/30',
-      path: '#',
+      path: '/dashboard/sales-report',
     },
     {
       id: 'stock',
