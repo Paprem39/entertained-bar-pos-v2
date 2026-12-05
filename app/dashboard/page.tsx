@@ -80,9 +80,9 @@ export default function AdminHub() {
       title: 'สต็อกสินค้า & ปรับยอด',
       desc: 'จัดการคลังสินค้าภายในบาร์, เช็กสต็อกคงเหลือ และ Adjust สต็อก',
       icon: '📦',
-      badge: 'เร็วๆ นี้',
-      badgeColor: 'bg-slate-800 text-slate-400',
-      path: '#',
+      badge: 'พร้อมใช้งาน',
+      badgeColor: 'bg-amber-500/20 text-amber-300 border border-amber-500/30',
+      path: '/dashboard/stock',
     },
     {
       id: 'logs',
