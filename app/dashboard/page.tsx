@@ -4,12 +4,15 @@ import { useState, useEffect } from 'react'
 import { supabase } from '../supabase'
 import { useRouter } from 'next/navigation'
 import Image from 'next/image'
+import { logAuditEvent } from '../lib/auditLogger'
+import { getCurrentAuditActor } from '../lib/currentActor'
 
 export default function AdminHub() {
   const [pendingCount, setPendingCount] = useState(0)
   const [activeUsersCount, setActiveUsersCount] = useState(0)
   const [pendingDrinkCount, setPendingDrinkCount] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [loggingOut, setLoggingOut] = useState(false)
   const router = useRouter()
 
   useEffect(() => {
@@ -40,6 +43,36 @@ export default function AdminHub() {
       console.error('Error fetching summary:', err)
     } finally {
       setLoading(false)
+    }
+  }
+
+  const handleLogout = async () => {
+    if (loggingOut) return
+    setLoggingOut(true)
+
+    try {
+      const actor = await getCurrentAuditActor()
+
+      await logAuditEvent({
+        severity: 'normal',
+        action: 'LOGOUT',
+        actor,
+        entityType: 'user_session',
+        entityId: actor.sessionId ?? actor.id ?? null,
+        targetName: actor.name ?? null,
+        description: `ออกจากระบบ (${actor.role || 'admin'})`,
+        oldValue: {
+          user_id: actor.id ?? null,
+          session_id: actor.sessionId ?? null,
+          logged_out_at: new Date().toISOString(),
+        },
+      })
+
+      await fetch('/api/auth', { method: 'DELETE' }).catch(() => null)
+    } catch (err) {
+      console.error('Logout audit error:', err)
+    } finally {
+      router.push('/')
     }
   }
 
@@ -85,13 +118,13 @@ export default function AdminHub() {
       path: '/dashboard/stock',
     },
     {
-      id: 'logs',
+      id: 'audit-log',
       title: 'Audit Log (ประวัติการทำงาน)',
       desc: 'ตรวจสอบทุกการเคลื่อนไหว: Login/Logout, เปิดบิล, แก้ไขราคา',
       icon: '📝',
-      badge: 'ระบบบันทึก',
-      badgeColor: 'bg-blue-500/20 text-blue-300 border border-blue-500/30',
-      path: '#',
+      badge: 'พร้อมใช้งาน',
+      badgeColor: 'bg-amber-500/20 text-amber-300 border border-amber-500/30',
+      path: '/dashboard/audit-log',
     },
     {
       id: 'profit',
@@ -135,10 +168,12 @@ export default function AdminHub() {
         </div>
 
         <button 
-          onClick={() => router.push('/')}
-          className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-amber-300 text-xs font-semibold rounded-xl border border-slate-700 transition shadow-sm"
+          type="button"
+          disabled={loggingOut}
+          onClick={handleLogout}
+          className="px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-amber-300 text-xs font-semibold rounded-xl border border-slate-700 transition shadow-sm cursor-pointer"
         >
-          ออกจากระบบ
+          {loggingOut ? 'กำลังออก...' : 'ออกจากระบบ'}
         </button>
       </header>
 

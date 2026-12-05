@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { supabase } from './supabase'
 import { useRouter } from 'next/navigation'
 import Image from 'next/image'
+import { logAuditEvent } from './lib/auditLogger'
 
 export default function LoginPage() {
   const [username, setUsername] = useState('')
@@ -11,7 +12,7 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false)
   const [errorMessage, setErrorMessage] = useState('')
   const [successMessage, setSuccessMessage] = useState('')
-  
+
   // State สำหรับ Modal สมัครขอสิทธิ์ (Register Request)
   const [showRegisterModal, setShowRegisterModal] = useState(false)
   const [regUsername, setRegUsername] = useState('')
@@ -42,29 +43,83 @@ export default function LoginPage() {
     setErrorMessage('')
     setSuccessMessage('')
 
+    const cleanUsername = username.trim()
+
     try {
       const res = await fetch('/api/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, pin })
+        body: JSON.stringify({ username: cleanUsername, pin })
       })
 
       const data = await res.json()
 
       if (!res.ok || !data.success) {
+        await logAuditEvent({
+          severity: 'alert',
+          action: 'FAILED_PIN_LOGIN',
+          actor: {
+            name: cleanUsername || 'ไม่ระบุชื่อผู้ใช้',
+            role: null,
+          },
+          entityType: 'user',
+          targetName: cleanUsername || null,
+          description: `พยายามเข้าสู่ระบบไม่สำเร็จสำหรับบัญชี "${cleanUsername || '-'}"`,
+          newValue: {
+            username: cleanUsername,
+            reason: data?.message || 'PIN ไม่ถูกต้อง หรือบัญชีถูกระงับ',
+            attempted_at: new Date().toISOString(),
+          },
+        })
+
         setErrorMessage(data.message || 'รหัส PIN ไม่ถูกต้อง หรือบัญชีถูกระงับการใช้งาน')
         setLoading(false)
         return
       }
 
-      setLoginRole(data.user.role)
+      const loggedUser = data.user || {}
+      const displayActorName =
+        loggedUser.display_name ||
+        loggedUser.full_name ||
+        loggedUser.name ||
+        loggedUser.username ||
+        cleanUsername
+
+      const sessionId = data.session_id ?? loggedUser.session_id ?? null
+
+      await logAuditEvent({
+        severity: data.wasKickedOut ? 'alert' : 'normal',
+        action: 'LOGIN',
+        actor: {
+          id: loggedUser.id ?? loggedUser.user_id ?? null,
+          name: displayActorName,
+          role: loggedUser.role ?? null,
+          sessionId,
+        },
+        entityType: 'user_session',
+        entityId: sessionId ?? loggedUser.id ?? null,
+        targetName: displayActorName,
+        description: data.wasKickedOut
+          ? `เข้าสู่ระบบ (${loggedUser.role || 'user'}) และเตะ Session เดิมที่ค้างอยู่ออก`
+          : `เข้าสู่ระบบ (${loggedUser.role || 'user'})`,
+        newValue: {
+          user_id: loggedUser.id ?? null,
+          username: loggedUser.username ?? cleanUsername,
+          role: loggedUser.role ?? null,
+          session_id: sessionId,
+          was_kicked_out: Boolean(data.wasKickedOut),
+          logged_in_at: new Date().toISOString(),
+        },
+      })
+
+      setLoginRole(loggedUser.role)
 
       // ถ้าตรวจพบว่ามีการเตะเครื่องเก่าออก ให้เปิด Custom Modal แทน alert()
       if (data.wasKickedOut) {
         setKickNoticeModal(true)
         setLoading(false)
       } else {
-        redirectUser(data.user.role)
+        redirectUser(loggedUser.role)
       }
 
     } catch (err) {
@@ -96,11 +151,14 @@ export default function LoginPage() {
       return
     }
 
+    const cleanRegUsername = regUsername.trim()
+    const cleanRegDisplayName = regDisplayName.trim()
+
     try {
       const { data: existingUser } = await supabase
         .from('users')
         .select('id')
-        .eq('username', regUsername)
+        .eq('username', cleanRegUsername)
         .single()
 
       if (existingUser) {
@@ -109,20 +167,40 @@ export default function LoginPage() {
         return
       }
 
-      const { error } = await supabase
+      const { data: insertedRows, error } = await supabase
         .from('users')
         .insert([
           {
-            username: regUsername,
-            display_name: regDisplayName,
+            username: cleanRegUsername,
+            display_name: cleanRegDisplayName,
             pin_hash: regPin,
             password_hash: 'PENDING_APPROVAL',
             role: regRole,
             is_active: false
           }
         ])
+        .select()
 
       if (error) throw error
+
+      await logAuditEvent({
+        severity: 'normal',
+        action: 'REGISTER_REQUEST',
+        actor: {
+          name: cleanRegDisplayName || cleanRegUsername,
+          role: regRole,
+        },
+        entityType: 'user',
+        entityId: insertedRows?.[0]?.id ?? null,
+        targetName: `${cleanRegDisplayName} (${cleanRegUsername})`,
+        description: `ส่งคำขอสมัครสิทธิ์ใช้งานตำแหน่ง ${regRole} (รอ Admin อนุมัติ)`,
+        newValue: {
+          username: cleanRegUsername,
+          display_name: cleanRegDisplayName,
+          role: regRole,
+          is_active: false,
+        },
+      })
 
       setSuccessMessage('ส่งคำขอสมัครสิทธิ์สำเร็จ! กรุณารอให้ Admin อนุมัติการเข้าใช้งาน')
       setShowRegisterModal(false)

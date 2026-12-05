@@ -23,6 +23,8 @@ import {
   Radio,
 } from 'lucide-react'
 import { supabase } from '../supabase'
+import { logAuditEvent } from '../lib/auditLogger'
+import { getCurrentAuditActor } from '../lib/currentActor'
 
 const PRESET_EMOJIS = ['🍾', '🍺', '🥃', '🧊', '🥤', '🍷', '🍸', '🍟', '🍗', '🍕', '🍉', '⚡', '🍹', '🥜']
 
@@ -269,6 +271,33 @@ export default function InventoryManager({
         return
       }
       savedProductId = editingProduct.id
+
+      const actor = await getCurrentAuditActor()
+      const priceChanged =
+        Number(editingProduct.normalPrice) !== payload.normal_price ||
+        Number(editingProduct.tournamentPrice) !== payload.tournament_price
+
+      await logAuditEvent({
+        severity: priceChanged ? 'alert' : 'normal',
+        action: priceChanged ? 'PRICE_CHANGE' : 'UPDATE_PRODUCT',
+        actor,
+        entityType: 'product',
+        entityId: String(editingProduct.id),
+        targetName: payload.name,
+        description: priceChanged
+          ? `แก้ไขราคาสินค้า "${payload.name}" (ปกติ ${editingProduct.normalPrice} -> ${payload.normal_price}, Tournament ${editingProduct.tournamentPrice} -> ${payload.tournament_price})`
+          : `แก้ไขข้อมูลสินค้า "${payload.name}"`,
+        oldValue: {
+          name: editingProduct.name,
+          normal_price: editingProduct.normalPrice,
+          tournament_price: editingProduct.tournamentPrice,
+        },
+        newValue: {
+          name: payload.name,
+          normal_price: payload.normal_price,
+          tournament_price: payload.tournament_price,
+        },
+      })
     } else {
       const { data, error } = await supabase
         .from('products')
@@ -287,6 +316,18 @@ export default function InventoryManager({
           minimum_qty: 5,
         }])
       }
+
+      const actor = await getCurrentAuditActor()
+      await logAuditEvent({
+        severity: 'normal',
+        action: 'CREATE_PRODUCT',
+        actor,
+        entityType: 'product',
+        entityId: savedProductId || null,
+        targetName: payload.name,
+        description: `เพิ่มสินค้าใหม่ "${payload.name}" (ราคาปกติ ${payload.normal_price} ฿)`,
+        newValue: payload,
+      })
     }
 
     setOpenProductModal(false)
@@ -455,20 +496,78 @@ export default function InventoryManager({
       created_at: new Date().toISOString(),
     }])
 
+    const actor = await getCurrentAuditActor()
+    const isAdjust = stockModal.mode === 'adjust'
+
+    await logAuditEvent({
+      severity: isAdjust ? 'alert' : 'normal',
+      action: isAdjust ? 'STOCK_ADJUST' : 'STOCK_IN',
+      actor,
+      entityType: 'product',
+      entityId: String(product.id),
+      targetName: product.name,
+      description: isAdjust
+        ? `ปรับยอดสต็อก "${product.name}" จาก ${currentQty} เป็น ${newQty} (${stockNote.trim() || 'ไม่ระบุหมายเหตุ'})`
+        : `รับสินค้า "${product.name}" เข้าสต็อก +${inputVal} (จาก ${currentQty} เป็น ${newQty})`,
+      oldValue: {
+        current_qty: currentQty,
+      },
+      newValue: {
+        current_qty: newQty,
+        delta: qtyChange,
+        note: stockNote.trim() || null,
+      },
+    })
+
     setStockModal({ isOpen: false, mode: null, product: null })
     fetchStocks(true)
   }
 
   // --- DELETE HANDLER ---
   const confirmDelete = async () => {
+    const actor = await getCurrentAuditActor()
+
     if (deleteModal.type === 'category' && deleteModal.id !== null) {
+      const targetCat = categories.find((c) => c.id === deleteModal.id)
       const { error } = await supabase.from('categories').delete().eq('id', deleteModal.id)
-      if (error) alert('ลบหมวดหมู่ไม่สำเร็จ: ' + error.message)
+      if (error) {
+        alert('ลบหมวดหมู่ไม่สำเร็จ: ' + error.message)
+      } else {
+        await logAuditEvent({
+          severity: 'alert',
+          action: 'DELETE_CATEGORY',
+          actor,
+          entityType: 'category',
+          entityId: String(deleteModal.id),
+          targetName: deleteModal.name,
+          description: `ลบหมวดหมู่สินค้า "${deleteModal.name}"`,
+          oldValue: targetCat ?? { id: deleteModal.id, name: deleteModal.name },
+        })
+      }
       fetchCategories(true)
     } else if (deleteModal.type === 'product' && deleteModal.id !== null) {
+      const targetProd = products.find((p) => p.id === deleteModal.id)
+      const targetStock = stocks.find((s) => s.productId === deleteModal.id)
+
       await supabase.from('stocks').delete().eq('product_id', deleteModal.id)
       const { error } = await supabase.from('products').delete().eq('id', deleteModal.id)
-      if (error) alert('ลบสินค้าไม่สำเร็จ: ' + error.message)
+      if (error) {
+        alert('ลบสินค้าไม่สำเร็จ: ' + error.message)
+      } else {
+        await logAuditEvent({
+          severity: 'alert',
+          action: 'DELETE_PRODUCT',
+          actor,
+          entityType: 'product',
+          entityId: String(deleteModal.id),
+          targetName: deleteModal.name,
+          description: `ลบสินค้า "${deleteModal.name}" ออกจากระบบ`,
+          oldValue: {
+            product: targetProd ?? { id: deleteModal.id, name: deleteModal.name },
+            stock_current_qty: targetStock?.currentQty ?? 0,
+          },
+        })
+      }
       fetchProducts(true)
       fetchStocks(true)
     }

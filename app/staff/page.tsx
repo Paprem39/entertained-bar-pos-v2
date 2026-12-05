@@ -3,6 +3,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '../supabase';
+import { logAuditEvent, type AuditActor } from '../lib/auditLogger';
+import { getCurrentAuditActor } from '../lib/currentActor';
 
 interface StaffMenuItem {
   id: string;
@@ -68,6 +70,8 @@ export default function StaffPortalPage() {
 
   // Staff Session Info
   const [staffName, setStaffName] = useState<string>('กำลังโหลด...');
+  const [staffActor, setStaffActor] = useState<AuditActor | null>(null);
+  const [loggingOut, setLoggingOut] = useState<boolean>(false);
 
   // Tab 1: Menu + Stock + Customer QR Modal
   const [menuItems, setMenuItems] = useState<StaffMenuItem[]>([]);
@@ -106,10 +110,22 @@ export default function StaffPortalPage() {
   useEffect(() => {
     const fetchSession = async () => {
       try {
-        const res = await fetch('/api/auth');
+        const res = await fetch('/api/auth', { cache: 'no-store' });
         const data = await res.json();
         if (data.authenticated && data.user) {
-          setStaffName(data.user.display_name || data.user.name || 'พนักงาน');
+          const displayName =
+            data.user.display_name ||
+            data.user.full_name ||
+            data.user.name ||
+            data.user.username ||
+            'พนักงาน';
+          setStaffName(displayName);
+          setStaffActor({
+            id: data.user.id ?? data.user.user_id ?? null,
+            name: displayName,
+            role: data.user.role ?? 'staff',
+            sessionId: data.session_id ?? data.user.session_id ?? null,
+          });
         } else {
           router.push('/');
         }
@@ -120,7 +136,7 @@ export default function StaffPortalPage() {
     fetchSession();
   }, [router]);
 
-  // 2. โหลดข้อมูลเมนู + สต็อกคงเหลือ (ดึงแยกตารางเพื่อลดโอกาส nested relation error)
+  // 2. โหลดข้อมูลเมนู + สต็อกคงเหลือ
   const fetchStaffMenu = async () => {
     try {
       setLoadingMenu(true);
@@ -409,12 +425,44 @@ export default function StaffPortalPage() {
   };
 
   const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+
     try {
+      const fetchedActor = await getCurrentAuditActor();
+      const actor: AuditActor = {
+        id: fetchedActor.id ?? staffActor?.id ?? null,
+        name:
+          fetchedActor.name && fetchedActor.name !== 'ไม่ระบุผู้ทำรายการ'
+            ? fetchedActor.name
+            : staffActor?.name || staffName || 'พนักงาน',
+        role: fetchedActor.role ?? staffActor?.role ?? 'staff',
+        sessionId: fetchedActor.sessionId ?? staffActor?.sessionId ?? null,
+      };
+
+      await logAuditEvent({
+        severity: 'normal',
+        action: 'LOGOUT',
+        actor,
+        entityType: 'user_session',
+        entityId: actor.sessionId ?? actor.id ?? null,
+        targetName: actor.name ?? null,
+        description: `ออกจากระบบหน้า Staff (${actor.role || 'staff'})`,
+        oldValue: {
+          user_id: actor.id ?? null,
+          session_id: actor.sessionId ?? null,
+          source_path: '/staff',
+          logged_out_at: new Date().toISOString(),
+        },
+      });
+
       await fetch('/api/auth', { method: 'DELETE' });
     } catch {
       // ignore
+    } finally {
+      setLoggingOut(false);
+      router.push('/');
     }
-    router.push('/');
   };
 
   // URL สร้างรูป QR Code ชี้ไปที่ /menu เพื่อให้ลูกค้าสแกนดูเมนู
@@ -445,10 +493,11 @@ export default function StaffPortalPage() {
 
           <button
             type="button"
+            disabled={loggingOut}
             onClick={handleLogout}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-rose-500/20 text-slate-200 hover:text-rose-300 border border-slate-700 text-xs font-bold transition cursor-pointer"
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-rose-500/20 disabled:opacity-60 text-slate-200 hover:text-rose-300 border border-slate-700 text-xs font-bold transition cursor-pointer"
           >
-            ออกจากระบบ
+            {loggingOut ? 'กำลังออก...' : 'ออกจากระบบ'}
           </button>
         </div>
 
@@ -815,9 +864,9 @@ export default function StaffPortalPage() {
                     <p className="text-sm font-bold text-slate-100">
                       ลูกค้า: {blk.customer || 'ไม่ระบุชื่อ'}
                     </p>
-                    <div className="flex items-center justify-between text-xs text-slate-400 font-mono pt-1 border-t border-slate-800">
-                      <span>บิล: {blk.bill_code || '-'}</span>
-                      <span className="text-amber-300 font-bold">แตะดูรายการ →</span>
+                    <div className="flex items-center justify-between text-xs text-slate-400 font-mono">
+                      <span>บิล #{blk.bill_code || '-'}</span>
+                      <span>เปิด {blk.time || '-'}</span>
                     </div>
                   </button>
                 ))}
@@ -827,27 +876,27 @@ export default function StaffPortalPage() {
         )}
       </main>
 
-      {/* Mobile Bottom Navigation */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 bg-slate-900/95 backdrop-blur border-t border-slate-800 z-30 grid grid-cols-3">
+      {/* Mobile Bottom Navigation Bar */}
+      <nav className="md:hidden fixed bottom-0 inset-x-0 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-3 z-40">
         <button
           type="button"
           onClick={() => setActiveTab('menu')}
-          className={`py-3 flex flex-col items-center gap-1 text-[11px] font-black cursor-pointer ${
+          className={`py-3 flex flex-col items-center justify-center text-[11px] font-bold cursor-pointer ${
             activeTab === 'menu' ? 'text-amber-400' : 'text-slate-400'
           }`}
         >
-          <span className="text-base">📋</span>
+          <span>📋</span>
           <span>เมนู &amp; สต็อก</span>
         </button>
         <button
           type="button"
           onClick={() => setActiveTab('drinks')}
-          className={`py-3 flex flex-col items-center gap-1 text-[11px] font-black cursor-pointer ${
+          className={`py-3 flex flex-col items-center justify-center text-[11px] font-bold cursor-pointer ${
             activeTab === 'drinks' ? 'text-amber-400' : 'text-slate-400'
           }`}
         >
-          <span className="text-base">🍹</span>
-          <span>ยอดดื่มของฉัน</span>
+          <span>🍹</span>
+          <span>ดื่มของฉัน</span>
         </button>
         <button
           type="button"
@@ -855,47 +904,40 @@ export default function StaffPortalPage() {
             setActiveTab('blocks');
             fetchOpenBlocks();
           }}
-          className={`py-3 flex flex-col items-center gap-1 text-[11px] font-black cursor-pointer ${
+          className={`py-3 flex flex-col items-center justify-center text-[11px] font-bold cursor-pointer ${
             activeTab === 'blocks' ? 'text-amber-400' : 'text-slate-400'
           }`}
         >
-          <span className="text-base">🧾</span>
-          <span>เช็กบิล ({activeBlocks.length})</span>
+          <span>🧾</span>
+          <span>บิลเปิดอยู่ ({activeBlocks.length})</span>
         </button>
       </nav>
 
-      {/* Modal แสดง QR Code เมนูให้ลูกค้าสแกน (ชี้ไปที่ /menu) */}
+      {/* Modal: QR Code เมนูสำหรับลูกค้า (/menu) */}
       {showQrModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-amber-500/30 text-slate-100 rounded-3xl p-6 max-w-sm w-full text-center space-y-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-sm w-full p-6 text-center space-y-4 shadow-2xl">
             <div>
-              <p className="text-[10px] font-bold tracking-[0.22em] text-amber-400/80 uppercase">
-                CUSTOMER QR MENU
-              </p>
-              <h3 className="text-xl font-black text-amber-400 mt-0.5">
-                สแกนดูรายการเมนู
-              </h3>
+              <h3 className="text-lg font-black text-amber-400">QR Code เมนูสำหรับลูกค้า</h3>
               <p className="text-xs text-slate-400 mt-1">
-                ให้ลูกค้าสแกนเพื่อเปิดหน้าเมนูบนมือถือ (แสดงเฉพาะชื่อและราคาขายปกติ)
+                ให้ลูกค้าสแกนเพื่อเปิดหน้าเมนูดูรายการและราคา
               </p>
             </div>
 
             {qrImageSrc ? (
-              <div className="w-56 h-56 mx-auto bg-white p-3 rounded-2xl border border-amber-500/20 flex items-center justify-center">
+              <div className="bg-white p-4 rounded-2xl inline-block mx-auto">
                 <img
                   src={qrImageSrc}
-                  alt="QR เมนูร้าน"
-                  className="w-full h-full object-contain"
+                  alt="Customer Menu QR Code"
+                  className="w-52 h-52 object-contain"
                 />
               </div>
             ) : (
-              <div className="w-56 h-56 mx-auto bg-slate-950 rounded-2xl border border-slate-800 flex items-center justify-center text-xs text-slate-500">
-                กำลังสร้าง QR Code...
-              </div>
+              <div className="py-10 text-xs text-slate-400">กำลังสร้าง QR Code...</div>
             )}
 
             <p className="text-[11px] font-mono text-slate-400 break-all bg-slate-950 px-3 py-2 rounded-xl border border-slate-800">
-              {publicMenuUrl}
+              {publicMenuUrl || '/menu'}
             </p>
 
             <button
@@ -903,83 +945,78 @@ export default function StaffPortalPage() {
               onClick={() => setShowQrModal(false)}
               className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-sm transition cursor-pointer"
             >
-              ปิดหน้าต่าง QR
+              ปิดหน้าต่าง
             </button>
           </div>
         </div>
       )}
 
-      {/* Modal ดูรายละเอียดบิลที่เปิดอยู่ (Read-Only สำหรับ Staff) */}
-      {(loadingBlockDetail || selectedBlockDetail) && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-md w-full shadow-2xl space-y-4 max-h-[85vh] flex flex-col">
+      {/* Modal: รายละเอียดบิลที่เปิดอยู่ (Read-only) */}
+      {(selectedBlockDetail || loadingBlockDetail) && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl max-h-[85vh] overflow-y-auto">
             {loadingBlockDetail || !selectedBlockDetail ? (
-              <div className="py-10 text-center text-slate-300 font-bold text-sm">
+              <div className="py-10 text-center text-sm font-bold text-slate-400">
                 กำลังโหลดรายการในบิล...
               </div>
             ) : (
               <>
-                <div className="flex items-start justify-between border-b border-slate-800 pb-3">
+                <div className="flex items-start justify-between gap-2 border-b border-slate-800 pb-3">
                   <div>
-                    <span className="text-[10px] font-black px-2 py-0.5 rounded bg-slate-800 text-slate-300">
-                      ดูอย่างเดียว (READ-ONLY)
+                    <span className="text-[11px] font-mono text-amber-400">
+                      บิล #{selectedBlockDetail.billNumber}
                     </span>
-                    <h3 className="text-lg font-black text-amber-400 mt-1">
+                    <h3 className="text-lg font-black text-white">
                       ลูกค้า: {selectedBlockDetail.customerName}
                     </h3>
-                    <p className="text-xs text-slate-400 font-mono">
-                      บิล {selectedBlockDetail.billNumber} • เปิด {formatThaiDateTime(selectedBlockDetail.openedAt)}
+                    <p className="text-[11px] text-slate-400 font-mono">
+                      เปิดเมื่อ: {formatThaiDateTime(selectedBlockDetail.openedAt)}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedBlockDetail(null)}
-                    className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 text-xs font-bold cursor-pointer"
-                  >
-                    ✕
-                  </button>
+                  <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300">
+                    ดูได้อย่างเดียว
+                  </span>
                 </div>
 
-                <div className="flex-1 overflow-y-auto space-y-2 pr-1">
-                  {selectedBlockDetail.items.length === 0 ? (
-                    <p className="text-center text-xs text-slate-500 py-8">
-                      ยังไม่มีรายการสั่งซื้อในบิลนี้
-                    </p>
-                  ) : (
-                    selectedBlockDetail.items.map((it) => (
+                {selectedBlockDetail.items.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-slate-400 font-bold">
+                    ยังไม่มีรายการสินค้าในบิลนี้
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {selectedBlockDetail.items.map((it) => (
                       <div
                         key={it.id}
-                        className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex items-center justify-between gap-2 text-xs"
+                        className="flex items-center justify-between text-xs bg-slate-950/80 border border-slate-800/80 rounded-xl px-3.5 py-2.5"
                       >
                         <div>
                           <p className="font-bold text-slate-100">{it.name}</p>
-                          <p className="text-slate-400 font-mono mt-0.5">
-                            ฿{it.unitPrice.toLocaleString()} x {it.qty}
+                          <p className="text-[11px] text-slate-400 font-mono">
+                            ฿{it.unitPrice.toLocaleString()} × {it.qty}
                           </p>
                         </div>
-                        <span className="font-mono font-black text-amber-400 text-sm">
+                        <span className="font-mono font-black text-amber-300">
                           ฿{it.lineTotal.toLocaleString()}
                         </span>
                       </div>
-                    ))
-                  )}
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between pt-3 border-t border-slate-800">
+                  <span className="text-sm font-bold text-slate-300">ยอดรวมปัจจุบัน</span>
+                  <span className="text-xl font-black text-emerald-400 font-mono">
+                    ฿{selectedBlockDetail.totalAmount.toLocaleString()}
+                  </span>
                 </div>
 
-                <div className="pt-3 border-t border-slate-800 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-slate-300">ยอดรวมสุทธิปัจจุบัน</span>
-                    <span className="text-2xl font-black text-amber-400 font-mono">
-                      ฿{selectedBlockDetail.totalAmount.toLocaleString()}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedBlockDetail(null)}
-                    className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs cursor-pointer"
-                  >
-                    ปิดหน้าต่าง
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedBlockDetail(null)}
+                  className="w-full py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-sm transition cursor-pointer"
+                >
+                  ปิดหน้าต่าง
+                </button>
               </>
             )}
           </div>
